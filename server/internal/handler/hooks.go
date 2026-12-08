@@ -238,9 +238,12 @@ func (s *Server) handleHooks(w http.ResponseWriter, r *http.Request) {
 		// Delay slightly to let final JSONL lines flush.
 		go func() {
 			time.Sleep(2 * time.Second)
-			if agentSource == "codex" && payload.TranscriptPath != "" {
+			switch {
+			case agentSource == "codex" && payload.TranscriptPath != "":
 				s.transcriptWatcher.StopCodex(payload.TranscriptPath)
-			} else {
+			case payload.HookEventName == "SessionEnd":
+				s.transcriptWatcher.End(payload.SessionID)
+			default:
 				s.transcriptWatcher.Stop(payload.SessionID)
 			}
 		}()

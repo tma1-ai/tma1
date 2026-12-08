@@ -97,6 +97,9 @@ type sessionWatch struct {
 	seen    map[string]struct{} // content hashes for dedup
 	stopped bool                // true after watcher goroutine exits (can be restarted)
 	ccUsage map[string]msgUsage
+	// seeded is set once rows written by an earlier process have been
+	// loaded into seen, so a server restart does not re-insert them.
+	seeded bool
 }
 
 // NewWatcher creates a transcript watcher that writes to the given GreptimeDB instance.
@@ -141,20 +144,33 @@ func (w *Watcher) Watch(sessionID, transcriptPath string) {
 	if ok && existing.ccUsage != nil {
 		usage = existing.ccUsage
 	}
-	sw := &sessionWatch{cancel: cancel, seen: seen, ccUsage: usage}
+	sw := &sessionWatch{cancel: cancel, seen: seen, ccUsage: usage, seeded: ok && existing.seeded}
 	w.sessions[sessionID] = sw
 
 	go w.tailFile(ctx, sessionID, transcriptPath, sw)
 	w.logger.Info("started watching transcript", "session", sessionID, "path", transcriptPath)
 }
 
-// Stop stops watching the transcript for the given session.
+// Stop stops watching the transcript for the given session. Claude Code
+// fires Stop after every turn and the next Watch re-reads the file from
+// the top, so the entry keeps its seen and usage maps for that re-read.
 func (w *Watcher) Stop(sessionID string) {
 	w.mu.Lock()
 	sw, ok := w.sessions[sessionID]
+	w.mu.Unlock()
+
 	if ok {
-		delete(w.sessions, sessionID)
+		sw.cancel()
+		w.logger.Info("stopped watching transcript", "session", sessionID)
 	}
+}
+
+// End stops watching and drops the session's state. A resumed session
+// reloads its dedup keys from tma1_messages.
+func (w *Watcher) End(sessionID string) {
+	w.mu.Lock()
+	sw, ok := w.sessions[sessionID]
+	delete(w.sessions, sessionID)
 	w.mu.Unlock()
 
 	if ok {
@@ -205,6 +221,22 @@ func (w *Watcher) tailFile(ctx context.Context, sessionID, filePath string, watc
 		return
 	}
 	defer f.Close()
+
+	w.mu.Lock()
+	seeded := watch.seeded
+	w.mu.Unlock()
+	if !seeded {
+		if err := w.loadPersistedKeys(ctx, sessionID, seen); err != nil {
+			// Reading without the persisted keys would re-insert the whole
+			// transcript; the next hook event retries.
+			w.logger.Warn("transcript: load persisted rows failed, will retry on next hook",
+				"session", sessionID, "error", err)
+			return
+		}
+		w.mu.Lock()
+		watch.seeded = true
+		w.mu.Unlock()
+	}
 
 	reader := bufio.NewReader(f)
 	var buf strings.Builder
@@ -340,14 +372,20 @@ func (w *Watcher) processLine(sessionID, line string, seen map[string]struct{}, 
 
 	// UUID distinguishes repeated user requests from replayed entries. Hash
 	// the full content so two long messages with a common prefix remain distinct.
-	isDup := func(msgType, content string) bool {
+	contentKey := func(msgType, content string) string {
 		h := sha256.Sum256([]byte(entry.UUID + "|" + msgType + "|" + role + "|" + content))
-		key := hex.EncodeToString(h[:16])
+		return hex.EncodeToString(h[:16])
+	}
+	claim := func(key string) bool {
 		if _, ok := seen[key]; ok {
-			return true
+			return false
 		}
 		seen[key] = struct{}{}
-		return false
+		return true
+	}
+	insert := func(key, messageType, role, content, toolName, toolUseID string, usage *msgUsage) {
+		w.insertMessage(ts, sessionID, messageType, role, content, model, toolName, toolUseID,
+			sourceRecordID(entry.UUID, key), usage)
 	}
 
 	// Determine message type from role.
@@ -395,16 +433,24 @@ func (w *Watcher) processLine(sessionID, line string, seen map[string]struct{}, 
 		}
 	}
 
+	// An earlier process already wrote this line's rows, including its
+	// usage; the usage fold above keeps later deltas correct.
+	if entry.UUID != "" {
+		if _, ok := seen[persistedLineKey(entry.UUID)]; ok {
+			return
+		}
+	}
+
 	// Try as string first.
 	var strContent string
 	if err := json.Unmarshal(content, &strContent); err == nil {
 		strContent = strings.TrimSpace(strContent)
-		if strContent != "" && !isDup(emitType, strContent) {
-			w.insertMessage(ts, sessionID, emitType, role, truncate(strContent, maxContentLen), model, "", "", usage)
+		if key := contentKey(emitType, strContent); strContent != "" && claim(key) {
+			insert(key, emitType, role, truncate(strContent, maxContentLen), "", "", usage)
 			usage = nil
 		}
 		if usage != nil {
-			w.insertMessage(ts, sessionID, "usage", "assistant", "", model, "", "", usage)
+			insert(usageRecordKey, "usage", "assistant", "", "", "", usage)
 		}
 		return
 	}
@@ -424,36 +470,120 @@ func (w *Watcher) processLine(sessionID, line string, seen map[string]struct{}, 
 		switch b.Type {
 		case "text":
 			text := strings.TrimSpace(b.Text)
-			if text != "" && !isDup(emitRole, text) {
-				w.insertMessage(ts, sessionID, emitRole, role, truncate(text, maxContentLen), model, "", "", usage)
+			if key := contentKey(emitRole, text); text != "" && claim(key) {
+				insert(key, emitRole, role, truncate(text, maxContentLen), "", "", usage)
 				usage = nil // attach usage to first emitted message only
 			}
 		case "thinking":
 			thinking := strings.TrimSpace(b.Thinking)
-			if thinking != "" && !isDup("thinking", thinking) {
-				w.insertMessage(ts, sessionID, "thinking", role, truncate(thinking, maxContentLen), model, "", "", nil)
+			if key := contentKey("thinking", thinking); thinking != "" && claim(key) {
+				insert(key, "thinking", role, truncate(thinking, maxContentLen), "", "", nil)
 			}
 		case "tool_use":
 			// tool_use dedup by ID, not content.
-			if _, ok := seen["tooluse:"+b.ID]; ok {
-				continue
+			if key := "tooluse:" + b.ID; claim(key) {
+				insert(key, "tool_use", emitRole, truncate(string(b.Input), maxToolInput), b.Name, b.ID, usage)
+				usage = nil
 			}
-			seen["tooluse:"+b.ID] = struct{}{}
-			inputStr := truncate(string(b.Input), maxToolInput)
-			w.insertMessage(ts, sessionID, "tool_use", emitRole, inputStr, model, b.Name, b.ID, usage)
-			usage = nil
 		case "tool_result":
-			if _, ok := seen["toolresult:"+b.ToolUseID]; ok {
-				continue
+			if key := "toolresult:" + b.ToolUseID; claim(key) {
+				resultStr := extractToolResultContent(b.Content)
+				insert(key, "tool_result", role, truncate(resultStr, maxToolContent), "", b.ToolUseID, nil)
 			}
-			seen["toolresult:"+b.ToolUseID] = struct{}{}
-			resultStr := extractToolResultContent(b.Content)
-			w.insertMessage(ts, sessionID, "tool_result", role, truncate(resultStr, maxToolContent), model, "", b.ToolUseID, nil)
 		}
 	}
 	if usage != nil {
-		w.insertMessage(ts, sessionID, "usage", "assistant", "", model, "", "", usage)
+		insert(usageRecordKey, "usage", "assistant", "", "", "", usage)
 	}
+}
+
+// usageRecordKey identifies a usage-only row; the line UUID in its
+// source_record_id keeps it unique.
+const usageRecordKey = "usage"
+
+// sourceRecordID is stored in tma1_messages.source_record_id as
+// "<line uuid>/<dedup key>" so a restarted watcher can rebuild both the
+// seen keys and the set of fully written lines from the table.
+func sourceRecordID(lineUUID, key string) string {
+	return lineUUID + "/" + key
+}
+
+func persistedLineKey(lineUUID string) string {
+	return "line:" + lineUUID
+}
+
+const persistedKeysPageSize = 1000
+
+// loadPersistedKeys fills seen from the rows this session already has in
+// tma1_messages. Rows written before source_record_id existed are not
+// covered.
+func (w *Watcher) loadPersistedKeys(ctx context.Context, sessionID string, seen map[string]struct{}) error {
+	for offset := 0; ; offset += persistedKeysPageSize {
+		rows, err := w.querySQL(ctx, fmt.Sprintf(
+			"SELECT DISTINCT source_record_id FROM tma1_messages WHERE session_id = '%s' "+
+				"AND source_record_id IS NOT NULL ORDER BY source_record_id LIMIT %d OFFSET %d",
+			escapeSQLString(sessionID), persistedKeysPageSize, offset))
+		if err != nil {
+			return err
+		}
+		for _, row := range rows {
+			if len(row) != 1 {
+				return fmt.Errorf("unexpected row width %d", len(row))
+			}
+			lineUUID, key, ok := strings.Cut(row[0], "/")
+			if !ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			if lineUUID != "" {
+				seen[persistedLineKey(lineUUID)] = struct{}{}
+			}
+			// SessionStart is written before the first message row.
+			seen[sessionStartKey] = struct{}{}
+		}
+		if len(rows) < persistedKeysPageSize {
+			return nil
+		}
+	}
+}
+
+// querySQL runs a SELECT and returns its rows as strings.
+func (w *Watcher) querySQL(ctx context.Context, sql string) ([][]string, error) {
+	ctx, cancel := context.WithTimeout(ctx, insertTimeout)
+	defer cancel()
+
+	form := url.Values{}
+	form.Set("sql", sql)
+	req, err := newPostRequest(ctx, w.sqlURL, form)
+	if err != nil {
+		return nil, fmt.Errorf("create request: %w", err)
+	}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("http request: %w", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("read response: %w", err)
+	}
+	if resp.StatusCode != 200 {
+		return nil, fmt.Errorf("status %d: %s", resp.StatusCode, strutil.SafeTruncate(string(body), 256))
+	}
+	var out struct {
+		Output []struct {
+			Records struct {
+				Rows [][]string `json:"rows"`
+			} `json:"records"`
+		} `json:"output"`
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
+		return nil, fmt.Errorf("decode response: %w", err)
+	}
+	if len(out.Output) != 1 {
+		return nil, fmt.Errorf("expected 1 result set, got %d", len(out.Output))
+	}
+	return out.Output[0].Records.Rows, nil
 }
 
 // extractToolResultContent normalizes tool_result content (string or [{text}] array).
@@ -481,15 +611,15 @@ func extractToolResultContent(raw json.RawMessage) string {
 	return string(raw)
 }
 
-func (w *Watcher) insertMessage(ts time.Time, sessionID, messageType, role, content, model, toolName, toolUseID string, usage *msgUsage) {
+func (w *Watcher) insertMessage(ts time.Time, sessionID, messageType, role, content, model, toolName, toolUseID, recordID string, usage *msgUsage) {
 	now := ts.UnixMilli()
 
 	var sql string
 	if usage != nil {
 		sql = fmt.Sprintf(
-			"INSERT INTO tma1_messages (ts, session_id, message_type, \"role\", content, model, tool_name, tool_use_id, "+
+			"INSERT INTO tma1_messages (ts, session_id, message_type, \"role\", content, model, tool_name, tool_use_id, source_record_id, "+
 				"input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, cache_creation_long_tokens, service_tier) "+
-				"VALUES (%d, '%s', '%s', '%s', '%s', '%s', '%s', '%s', %d, %d, %d, %d, %s, %s)",
+				"VALUES (%d, '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s', %d, %d, %d, %d, %s, %s)",
 			now,
 			escapeSQLString(sessionID),
 			escapeSQLString(messageType),
@@ -498,6 +628,7 @@ func (w *Watcher) insertMessage(ts time.Time, sessionID, messageType, role, cont
 			escapeSQLString(model),
 			escapeSQLString(toolName),
 			escapeSQLString(toolUseID),
+			escapeSQLString(recordID),
 			usage.InputTokens,
 			usage.OutputTokens,
 			usage.CacheReadTokens,
@@ -507,8 +638,8 @@ func (w *Watcher) insertMessage(ts time.Time, sessionID, messageType, role, cont
 		)
 	} else {
 		sql = fmt.Sprintf(
-			"INSERT INTO tma1_messages (ts, session_id, message_type, \"role\", content, model, tool_name, tool_use_id) "+
-				"VALUES (%d, '%s', '%s', '%s', '%s', '%s', '%s', '%s')",
+			"INSERT INTO tma1_messages (ts, session_id, message_type, \"role\", content, model, tool_name, tool_use_id, source_record_id) "+
+				"VALUES (%d, '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s')",
 			now,
 			escapeSQLString(sessionID),
 			escapeSQLString(messageType),
@@ -517,6 +648,7 @@ func (w *Watcher) insertMessage(ts time.Time, sessionID, messageType, role, cont
 			escapeSQLString(model),
 			escapeSQLString(toolName),
 			escapeSQLString(toolUseID),
+			escapeSQLString(recordID),
 		)
 	}
 
