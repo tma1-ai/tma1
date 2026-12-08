@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.3.0-beta7
+
+- **Claude Code conversations are stored once.** The transcript watcher
+  re-read the transcript after every turn and appended every message and its
+  token usage to `tma1_messages` again, so token and cost totals from that
+  table were inflated. Each transcript line is now stored once, across turns
+  and server restarts. Rows written before this release are not changed, and
+  a session that is active during the upgrade stores its earlier messages
+  once more.
+- **A transcript line GreptimeDB does not accept holds that session's
+  ingestion** at that line, with a warning in the server log on every retry.
+- **The session list filter matches conversation text.** Keywords match
+  prompts and model replies as well as tool calls.
+- **The Search tab shows each message once** and centers the snippet on the
+  first keyword hit.
+
 ## v0.3.0-beta6
 
 - **Session search takes several keywords.** The session list filter, the
