@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"net/url"
 	"os"
 	"strconv"
@@ -60,6 +61,11 @@ type Watcher struct {
 	// would both write rows for the same Codex event. handler.New
 	// installs the gate at startup; main.go does the wiring.
 	IsLiveSession func(sessionID string) bool
+
+	// shutdown parents every Claude Code tail, so StopAll also reaches a
+	// retired tail that a replacement has displaced from sessions.
+	shutdown       context.Context
+	cancelShutdown context.CancelFunc
 }
 
 // recordCodexParentSession publishes the parent UUID for a Codex
@@ -97,6 +103,23 @@ type sessionWatch struct {
 	seen    map[string]struct{} // content hashes for dedup
 	stopped bool                // true after watcher goroutine exits (can be restarted)
 	ccUsage map[string]msgUsage
+
+	// Claude Code only; guarded by Watcher.mu except where noted.
+	//
+	// Stop and End close drain: the tail reads the complete lines already
+	// in the file, then exits. The entry is marked stopped at once so the
+	// next Watch starts a replacement, which waits for done before it
+	// touches seen, so two tails never write for one session. ended
+	// entries are removed when their tail exits, or at End if it already
+	// has.
+	done     chan struct{}
+	drain    chan struct{}
+	draining bool
+	ended    bool
+	exited   bool
+	// seeded means seen holds every row this session has in tma1_messages.
+	// Owned by the tail goroutine; handed over through done.
+	seeded bool
 }
 
 // NewWatcher creates a transcript watcher that writes to the given GreptimeDB instance.
@@ -128,39 +151,59 @@ func (w *Watcher) Watch(sessionID, transcriptPath string) {
 		return // already watching
 	}
 
-	// Reuse existing seen map to avoid re-inserting previously processed lines.
-	var seen map[string]struct{}
-	if ok && existing.seen != nil {
-		seen = existing.seen
-	} else {
-		seen = make(map[string]struct{})
+	if w.shutdown == nil {
+		w.shutdown, w.cancelShutdown = context.WithCancel(context.Background())
 	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	usage := make(map[string]msgUsage)
-	if ok && existing.ccUsage != nil {
-		usage = existing.ccUsage
+	ctx, cancel := context.WithCancel(w.shutdown)
+	sw := &sessionWatch{cancel: cancel, done: make(chan struct{}), drain: make(chan struct{})}
+	if ok && !existing.ended {
+		sw.seen, sw.ccUsage = existing.seen, existing.ccUsage
 	}
-	sw := &sessionWatch{cancel: cancel, seen: seen, ccUsage: usage}
+	if sw.seen == nil {
+		sw.seen = make(map[string]struct{})
+	}
+	if sw.ccUsage == nil {
+		sw.ccUsage = make(map[string]msgUsage)
+	}
 	w.sessions[sessionID] = sw
 
-	go w.tailFile(ctx, sessionID, transcriptPath, sw)
+	go w.tailFile(ctx, sessionID, transcriptPath, sw, existing)
 	w.logger.Info("started watching transcript", "session", sessionID, "path", transcriptPath)
 }
 
-// Stop stops watching the transcript for the given session.
+// Stop retires the session's tail once it has stored the complete lines
+// already in the file. Claude Code fires Stop after every turn, and the
+// next Watch re-reads the file from the top, so the entry keeps its seen
+// and usage maps for that re-read.
 func (w *Watcher) Stop(sessionID string) {
-	w.mu.Lock()
-	sw, ok := w.sessions[sessionID]
-	if ok {
-		delete(w.sessions, sessionID)
-	}
-	w.mu.Unlock()
+	w.retire(sessionID, false)
+}
 
-	if ok {
-		sw.cancel()
-		w.logger.Info("stopped watching transcript", "session", sessionID)
+// End retires the tail like Stop and drops the session's state once the
+// tail exits. A resumed session reloads its dedup keys from tma1_messages.
+func (w *Watcher) End(sessionID string) {
+	w.retire(sessionID, true)
+}
+
+func (w *Watcher) retire(sessionID string, ended bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	sw, ok := w.sessions[sessionID]
+	if !ok {
+		return
 	}
+	sw.stopped = true
+	if sw.drain != nil && !sw.draining {
+		sw.draining = true
+		close(sw.drain)
+	}
+	if ended {
+		sw.ended = true
+		if sw.exited {
+			delete(w.sessions, sessionID)
+		}
+	}
+	w.logger.Info("stopping transcript watcher", "session", sessionID, "end", ended)
 }
 
 // StopAll stops all active watchers. Called on server shutdown.
@@ -168,6 +211,9 @@ func (w *Watcher) StopAll() {
 	w.mu.Lock()
 	sessions := w.sessions
 	w.sessions = make(map[string]*sessionWatch)
+	if w.cancelShutdown != nil {
+		w.cancelShutdown()
+	}
 	w.mu.Unlock()
 
 	for _, sw := range sessions {
@@ -175,16 +221,38 @@ func (w *Watcher) StopAll() {
 	}
 }
 
-func (w *Watcher) tailFile(ctx context.Context, sessionID, filePath string, watch *sessionWatch) {
+func (w *Watcher) tailFile(ctx context.Context, sessionID, filePath string, watch, prev *sessionWatch) {
 	seen, usage := watch.seen, watch.ccUsage
 	// Mark as stopped on exit — preserves seen map so Watch() can retry without re-inserting.
 	defer func() {
 		w.mu.Lock()
+		watch.exited = true
 		if sw := w.sessions[sessionID]; sw == watch {
 			sw.stopped = true
+			if sw.ended {
+				delete(w.sessions, sessionID)
+			}
 		}
 		w.mu.Unlock()
+		if watch.cancel != nil {
+			watch.cancel() // releases the child of the shutdown context
+		}
+		if watch.done != nil {
+			close(watch.done)
+		}
 	}()
+
+	// prev is already retired. Wait even if this tail is cancelled, so a
+	// later replacement cannot overlap with prev.
+	if prev != nil && prev.done != nil {
+		<-prev.done
+		w.mu.Lock()
+		inherit := !prev.ended
+		w.mu.Unlock()
+		if inherit {
+			watch.seeded = prev.seeded
+		}
+	}
 
 	// Wait briefly for the file to appear (hook may arrive before file is created).
 	var f *os.File
@@ -206,8 +274,25 @@ func (w *Watcher) tailFile(ctx context.Context, sessionID, filePath string, watc
 	}
 	defer f.Close()
 
+	// Reading without the persisted keys would re-insert the whole
+	// transcript, and the hook that started this tail may be the last one.
+	for backoff := writeRetryMin; !watch.seeded; backoff = min(2*backoff, writeRetryMax) {
+		err := w.loadPersistedKeys(ctx, sessionID, seen)
+		if err == nil {
+			watch.seeded = true
+			break
+		}
+		w.logger.Warn("transcript: load persisted rows failed, retrying", "session", sessionID, "error", err)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(backoff):
+		}
+	}
+
 	reader := bufio.NewReader(f)
 	var buf strings.Builder
+	draining := false
 
 	for {
 		select {
@@ -222,17 +307,26 @@ func (w *Watcher) tailFile(ctx context.Context, sessionID, filePath string, watc
 			if strings.HasSuffix(line, "\n") {
 				trimmed := strings.TrimSpace(buf.String())
 				buf.Reset()
-				if trimmed != "" {
-					w.processLine(sessionID, trimmed, seen, usage)
+				if trimmed != "" && !w.processLine(ctx, sessionID, trimmed, seen, usage) {
+					// Cancelled with a write in an unknown state; the
+					// next tail reconciles against tma1_messages.
+					watch.seeded = false
+					return
 				}
 			}
 			continue
 		}
 
 		if err == io.EOF {
+			if draining {
+				return
+			}
 			select {
 			case <-ctx.Done():
 				return
+			case <-watch.drain:
+				// Read once more: lines may have landed since this EOF.
+				draining = true
 			case <-time.After(pollInterval):
 			}
 			continue
@@ -294,18 +388,22 @@ type contentBlock struct {
 	Content   json.RawMessage `json:"content"`     // tool_result (string or array)
 }
 
-func (w *Watcher) processLine(sessionID, line string, seen map[string]struct{}, usageByResponse map[string]msgUsage) {
+// processLine stores one transcript line and reports false only when ctx
+// is cancelled before the line is stored. Lines are stored in file order:
+// the tail does not read past a line until it is stored, so usage deltas
+// always build on what is stored, in this process or after a restart.
+func (w *Watcher) processLine(ctx context.Context, sessionID, line string, seen map[string]struct{}, usageByResponse map[string]msgUsage) bool {
 	var entry transcriptEntry
 	if err := json.Unmarshal([]byte(line), &entry); err != nil {
-		return // skip unparseable
+		return true // skip unparseable
 	}
 
 	// Only process user/assistant conversation entries.
 	if entry.Type != "user" && entry.Type != "assistant" {
-		return
+		return true
 	}
 	if entry.Message == nil {
-		return
+		return true
 	}
 
 	ts, err := time.Parse(time.RFC3339Nano, entry.Timestamp)
@@ -335,19 +433,17 @@ func (w *Watcher) processLine(sessionID, line string, seen map[string]struct{}, 
 	// Content can be a string or array of blocks.
 	content := entry.Message.Content
 	if len(content) == 0 {
-		return
+		return true
 	}
+
+	lineID := transcriptLineID(line)
+	lineKey := persistedLineKey(lineID)
 
 	// UUID distinguishes repeated user requests from replayed entries. Hash
 	// the full content so two long messages with a common prefix remain distinct.
-	isDup := func(msgType, content string) bool {
+	contentKey := func(msgType, content string) string {
 		h := sha256.Sum256([]byte(entry.UUID + "|" + msgType + "|" + role + "|" + content))
-		key := hex.EncodeToString(h[:16])
-		if _, ok := seen[key]; ok {
-			return true
-		}
-		seen[key] = struct{}{}
-		return false
+		return hex.EncodeToString(h[:16])
 	}
 
 	// Determine message type from role.
@@ -358,6 +454,7 @@ func (w *Watcher) processLine(sessionID, line string, seen map[string]struct{}, 
 
 	// Streaming entries repeat response-level counters; persist only their increases.
 	var usage *msgUsage
+	commitUsage := func() {}
 	if entry.Type == "assistant" && entry.Message.Usage != nil {
 		usage = entry.Message.Usage
 		if id := entry.Message.ID; id != "" {
@@ -387,7 +484,7 @@ func (w *Watcher) processLine(sessionID, line string, seen map[string]struct{}, 
 				// count it again; this entry's own split stays unknown.
 				current.CacheCreation = previous.CacheCreation
 			}
-			usageByResponse[id] = current
+			commitUsage = func() { usageByResponse[id] = current }
 			usage = &delta
 			if recorded && delta.countsZero() {
 				usage = nil
@@ -395,65 +492,250 @@ func (w *Watcher) processLine(sessionID, line string, seen map[string]struct{}, 
 		}
 	}
 
-	// Try as string first.
+	// The line is already stored; folding its counters keeps later
+	// streaming deltas correct after a restart.
+	if _, ok := seen[lineKey]; ok {
+		commitUsage()
+		return true
+	}
+
+	var rows []messageRow
+	claimed := map[string]struct{}{}
+	claim := func(key string) bool {
+		if _, ok := seen[key]; ok {
+			return false
+		}
+		if _, ok := claimed[key]; ok {
+			return false
+		}
+		claimed[key] = struct{}{}
+		return true
+	}
+	// Usage rides on the first text or tool_use row of the line.
+	add := func(key, messageType, role, content, toolName, toolUseID string, withUsage bool) {
+		row := messageRow{recordID: lineID + "/" + key, messageType: messageType, role: role,
+			content: content, toolName: toolName, toolUseID: toolUseID}
+		if withUsage {
+			row.usage, usage = usage, nil
+		}
+		rows = append(rows, row)
+	}
+
 	var strContent string
 	if err := json.Unmarshal(content, &strContent); err == nil {
 		strContent = strings.TrimSpace(strContent)
-		if strContent != "" && !isDup(emitType, strContent) {
-			w.insertMessage(ts, sessionID, emitType, role, truncate(strContent, maxContentLen), model, "", "", usage)
-			usage = nil
+		if key := contentKey(emitType, strContent); strContent != "" && claim(key) {
+			add(key, emitType, role, truncate(strContent, maxContentLen), "", "", true)
 		}
-		if usage != nil {
-			w.insertMessage(ts, sessionID, "usage", "assistant", "", model, "", "", usage)
+	} else {
+		var blocks []contentBlock
+		if err := json.Unmarshal(content, &blocks); err != nil {
+			return true
 		}
-		return
-	}
-
-	// Parse as array of blocks.
-	var blocks []contentBlock
-	if err := json.Unmarshal(content, &blocks); err != nil {
-		return
-	}
-
-	emitRole := role
-	if role != "user" {
-		emitRole = "assistant"
-	}
-
-	for _, b := range blocks {
-		switch b.Type {
-		case "text":
-			text := strings.TrimSpace(b.Text)
-			if text != "" && !isDup(emitRole, text) {
-				w.insertMessage(ts, sessionID, emitRole, role, truncate(text, maxContentLen), model, "", "", usage)
-				usage = nil // attach usage to first emitted message only
+		emitRole := role
+		if role != "user" {
+			emitRole = "assistant"
+		}
+		for _, b := range blocks {
+			switch b.Type {
+			case "text":
+				text := strings.TrimSpace(b.Text)
+				if key := contentKey(emitRole, text); text != "" && claim(key) {
+					add(key, emitRole, role, truncate(text, maxContentLen), "", "", true)
+				}
+			case "thinking":
+				thinking := strings.TrimSpace(b.Thinking)
+				if key := contentKey("thinking", thinking); thinking != "" && claim(key) {
+					add(key, "thinking", role, truncate(thinking, maxContentLen), "", "", false)
+				}
+			case "tool_use":
+				// tool_use dedup by ID, not content.
+				if key := "tooluse:" + b.ID; claim(key) {
+					add(key, "tool_use", emitRole, truncate(string(b.Input), maxToolInput), b.Name, b.ID, true)
+				}
+			case "tool_result":
+				if key := "toolresult:" + b.ToolUseID; claim(key) {
+					resultStr := extractToolResultContent(b.Content)
+					add(key, "tool_result", role, truncate(resultStr, maxToolContent), "", b.ToolUseID, false)
+				}
 			}
-		case "thinking":
-			thinking := strings.TrimSpace(b.Thinking)
-			if thinking != "" && !isDup("thinking", thinking) {
-				w.insertMessage(ts, sessionID, "thinking", role, truncate(thinking, maxContentLen), model, "", "", nil)
-			}
-		case "tool_use":
-			// tool_use dedup by ID, not content.
-			if _, ok := seen["tooluse:"+b.ID]; ok {
-				continue
-			}
-			seen["tooluse:"+b.ID] = struct{}{}
-			inputStr := truncate(string(b.Input), maxToolInput)
-			w.insertMessage(ts, sessionID, "tool_use", emitRole, inputStr, model, b.Name, b.ID, usage)
-			usage = nil
-		case "tool_result":
-			if _, ok := seen["toolresult:"+b.ToolUseID]; ok {
-				continue
-			}
-			seen["toolresult:"+b.ToolUseID] = struct{}{}
-			resultStr := extractToolResultContent(b.Content)
-			w.insertMessage(ts, sessionID, "tool_result", role, truncate(resultStr, maxToolContent), model, "", b.ToolUseID, nil)
 		}
 	}
 	if usage != nil {
-		w.insertMessage(ts, sessionID, "usage", "assistant", "", model, "", "", usage)
+		add(usageRecordKey, "usage", "assistant", "", "", "", true)
 	}
+
+	if len(rows) > 0 {
+		if err := w.storeLine(ctx, ts, sessionID, model, rows); err != nil {
+			return false
+		}
+	}
+	for key := range claimed {
+		seen[key] = struct{}{}
+	}
+	seen[lineKey] = struct{}{}
+	commitUsage()
+	return true
+}
+
+const (
+	writeRetryMin = 500 * time.Millisecond
+	writeRetryMax = 30 * time.Second
+)
+
+// storeLine writes one line's rows, retrying until they are stored or ctx
+// is cancelled. A failed write may still have been applied, so the line
+// is looked up by its first record id before it is written again; the
+// rows of a line are stored together, so finding one means the write was
+// applied. A line GreptimeDB never accepts holds the session's ingestion
+// at that line, logged on every attempt, rather than breaking the order
+// usage deltas depend on.
+func (w *Watcher) storeLine(ctx context.Context, ts time.Time, sessionID, model string, rows []messageRow) error {
+	backoff := writeRetryMin
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := w.writeMessages(ts, sessionID, model, rows)
+		if err == nil {
+			return nil
+		}
+		w.logger.Warn("transcript write failed, retrying",
+			"session", sessionID, "record", rows[0].recordID, "error", err)
+		for {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(backoff):
+				backoff = min(2*backoff, writeRetryMax)
+			}
+			stored, err := w.lineStored(ctx, sessionID, rows[0].recordID)
+			if err == nil {
+				if stored {
+					return nil
+				}
+				break
+			}
+			w.logger.Warn("transcript write check failed, retrying", "session", sessionID, "error", err)
+		}
+	}
+}
+
+func (w *Watcher) lineStored(ctx context.Context, sessionID, recordID string) (bool, error) {
+	rows, err := w.querySQL(ctx, fmt.Sprintf(
+		"SELECT source_record_id FROM tma1_messages WHERE session_id = '%s' AND source_record_id = '%s' LIMIT 1",
+		escapeSQLString(sessionID), escapeSQLString(recordID)))
+	if err != nil {
+		return false, err
+	}
+	return len(rows) > 0, nil
+}
+
+// usageRecordKey identifies a usage-only row within its line.
+const usageRecordKey = "usage"
+
+// transcriptLineID identifies a JSONL line by its bytes. Claude Code only
+// appends to transcripts, so a line keeps its ID across re-reads, and the ID
+// does not depend on uuid or message.id being present.
+func transcriptLineID(line string) string {
+	h := sha256.Sum256([]byte(line))
+	return hex.EncodeToString(h[:16])
+}
+
+func persistedLineKey(lineID string) string {
+	return "line:" + lineID
+}
+
+const persistedKeysPageSize = 1000
+
+// loadPersistedKeys fills seen from the rows this session already has in
+// tma1_messages; source_record_id holds "<line id>/<dedup key>". Rows
+// written before source_record_id existed are not covered.
+func (w *Watcher) loadPersistedKeys(ctx context.Context, sessionID string, seen map[string]struct{}) error {
+	for offset := 0; ; offset += persistedKeysPageSize {
+		rows, err := w.querySQL(ctx, fmt.Sprintf(
+			"SELECT DISTINCT source_record_id FROM tma1_messages WHERE session_id = '%s' "+
+				"AND source_record_id IS NOT NULL ORDER BY source_record_id LIMIT %d OFFSET %d",
+			escapeSQLString(sessionID), persistedKeysPageSize, offset))
+		if err != nil {
+			return err
+		}
+		for _, row := range rows {
+			if len(row) != 1 {
+				return fmt.Errorf("unexpected row width %d", len(row))
+			}
+			lineID, key, ok := strings.Cut(row[0], "/")
+			if !ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			seen[persistedLineKey(lineID)] = struct{}{}
+			// SessionStart is written before the first message row.
+			seen[sessionStartKey] = struct{}{}
+		}
+		if len(rows) < persistedKeysPageSize {
+			return nil
+		}
+	}
+}
+
+// querySQL runs a SELECT and returns its rows as strings.
+func (w *Watcher) querySQL(ctx context.Context, sql string) ([][]string, error) {
+	body, err := w.postSQL(ctx, sql)
+	if err != nil {
+		return nil, err
+	}
+	var out struct {
+		Output []struct {
+			Records struct {
+				Rows [][]string `json:"rows"`
+			} `json:"records"`
+		} `json:"output"`
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
+		return nil, fmt.Errorf("decode response: %w", err)
+	}
+	if len(out.Output) != 1 {
+		return nil, fmt.Errorf("expected 1 result set, got %d", len(out.Output))
+	}
+	return out.Output[0].Records.Rows, nil
+}
+
+// postSQL runs one statement and fails on any GreptimeDB error, including
+// one reported in a 200 response.
+func (w *Watcher) postSQL(ctx context.Context, sql string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, insertTimeout)
+	defer cancel()
+
+	form := url.Values{}
+	form.Set("sql", sql)
+	req, err := newPostRequest(ctx, w.sqlURL, form)
+	if err != nil {
+		return nil, fmt.Errorf("create request: %w", err)
+	}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("http request: %w", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("read response: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("status %d: %s", resp.StatusCode, strutil.SafeTruncate(string(body), 256))
+	}
+	var status struct {
+		Code  int    `json:"code"`
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(body, &status); err != nil {
+		return nil, fmt.Errorf("decode response: %w", err)
+	}
+	if status.Code != 0 || status.Error != "" {
+		return nil, fmt.Errorf("greptimedb error %d: %s", status.Code, status.Error)
+	}
+	return body, nil
 }
 
 // extractToolResultContent normalizes tool_result content (string or [{text}] array).
@@ -481,50 +763,46 @@ func extractToolResultContent(raw json.RawMessage) string {
 	return string(raw)
 }
 
-func (w *Watcher) insertMessage(ts time.Time, sessionID, messageType, role, content, model, toolName, toolUseID string, usage *msgUsage) {
-	now := ts.UnixMilli()
+type messageRow struct {
+	recordID, messageType, role, content, toolName, toolUseID string
+	usage                                                     *msgUsage
+}
 
-	var sql string
-	if usage != nil {
-		sql = fmt.Sprintf(
-			"INSERT INTO tma1_messages (ts, session_id, message_type, \"role\", content, model, tool_name, tool_use_id, "+
-				"input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, cache_creation_long_tokens, service_tier) "+
-				"VALUES (%d, '%s', '%s', '%s', '%s', '%s', '%s', '%s', %d, %d, %d, %d, %s, %s)",
-			now,
+// writeMessages stores one transcript line's rows with a single INSERT.
+// tma1_messages has one region, and GreptimeDB writes one request to a
+// region as one WAL entry, so the rows land together or not at all.
+func (w *Watcher) writeMessages(ts time.Time, sessionID, model string, rows []messageRow) error {
+	var sb strings.Builder
+	sb.WriteString("INSERT INTO tma1_messages (ts, session_id, message_type, \"role\", content, model, tool_name, tool_use_id, source_record_id, " +
+		"input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, cache_creation_long_tokens, service_tier) VALUES ")
+	for i, r := range rows {
+		if i > 0 {
+			sb.WriteString(", ")
+		}
+		fmt.Fprintf(&sb, "(%d, '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s', ",
+			ts.UnixMilli(),
 			escapeSQLString(sessionID),
-			escapeSQLString(messageType),
-			escapeSQLString(role),
-			escapeSQLString(content),
+			escapeSQLString(r.messageType),
+			escapeSQLString(r.role),
+			escapeSQLString(r.content),
 			escapeSQLString(model),
-			escapeSQLString(toolName),
-			escapeSQLString(toolUseID),
-			usage.InputTokens,
-			usage.OutputTokens,
-			usage.CacheReadTokens,
-			usage.CacheCreationTokens,
-			usage.longCacheWriteSQL(),
-			nullableString(usage.ServiceTier),
-		)
-	} else {
-		sql = fmt.Sprintf(
-			"INSERT INTO tma1_messages (ts, session_id, message_type, \"role\", content, model, tool_name, tool_use_id) "+
-				"VALUES (%d, '%s', '%s', '%s', '%s', '%s', '%s', '%s')",
-			now,
-			escapeSQLString(sessionID),
-			escapeSQLString(messageType),
-			escapeSQLString(role),
-			escapeSQLString(content),
-			escapeSQLString(model),
-			escapeSQLString(toolName),
-			escapeSQLString(toolUseID),
-		)
+			escapeSQLString(r.toolName),
+			escapeSQLString(r.toolUseID),
+			escapeSQLString(r.recordID))
+		if u := r.usage; u != nil {
+			fmt.Fprintf(&sb, "%d, %d, %d, %d, %s, %s)", u.InputTokens, u.OutputTokens, u.CacheReadTokens,
+				u.CacheCreationTokens, u.longCacheWriteSQL(), nullableString(u.ServiceTier))
+		} else {
+			sb.WriteString("NULL, NULL, NULL, NULL, NULL, NULL)")
+		}
 	}
 
-	go func() {
-		insertSem <- struct{}{}        // acquire
-		defer func() { <-insertSem }() // release
-		w.execSQL(sql)
-	}()
+	insertSem <- struct{}{}
+	defer func() { <-insertSem }()
+	// Not tied to the tail's context, so cancelling a tail does not leave
+	// a write in an unknown state.
+	_, err := w.postSQL(context.Background(), sb.String())
+	return err
 }
 
 func (w *Watcher) execSQL(sql string) {

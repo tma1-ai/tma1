@@ -11,14 +11,26 @@ function sess_hookTermSQL(term) {
   return "(tool_name LIKE '%" + e + "%' OR tool_input LIKE '%" + e + "%' OR tool_result LIKE '%" + e + "%')";
 }
 
+function sess_messageTermSQL(term) {
+  return "matches_term(content, '" + escapeSQLString(term) + "')";
+}
+
 // Session ids for the list. Activity is judged over every event in scope,
 // and each keyword gets its own aggregate: a keyword prefilter in WHERE
 // would drop the PreToolUse / UserPromptSubmit rows that mark a session
 // active whenever the keywords appear only in other events.
-function sess_listSessionIdsSQL(scopeWhere, terms) {
+// msgSessionIds[i] lists the sessions whose conversation matches terms[i];
+// prompts and model output live in tma1_messages, not in hook events.
+function sess_listSessionIdsSQL(scopeWhere, terms, msgSessionIds) {
   var having = "SUM(CASE WHEN event_type IN ('UserPromptSubmit','PreToolUse') THEN 1 ELSE 0 END) > 0";
   for (var i = 0; i < terms.length; i++) {
-    having += " AND SUM(CASE WHEN " + sess_hookTermSQL(terms[i]) + " THEN 1 ELSE 0 END) > 0";
+    var cond = "SUM(CASE WHEN " + sess_hookTermSQL(terms[i]) + " THEN 1 ELSE 0 END) > 0";
+    var ids = msgSessionIds[i] || [];
+    if (ids.length) {
+      cond = "(" + cond + " OR session_id IN (" +
+        ids.map(function(id) { return "'" + escapeSQLString(id) + "'"; }).join(',') + "))";
+    }
+    having += " AND " + cond;
   }
   return "SELECT session_id FROM tma1_hook_events WHERE " + scopeWhere +
     " GROUP BY session_id HAVING " + having +
@@ -118,7 +130,12 @@ async function sess_loadList() {
   // avoids GreptimeDB planner memory issues — same approach as prompts.js pr_sourceSessionIDs.
   var activeWhere = supportedAgentWhere() + " AND ts > NOW() - INTERVAL '" + iv + "'";
   if (source) activeWhere += " AND agent_source = '" + escapeSQLString(source) + "'";
-  var idsRes = await query(sess_listSessionIdsSQL(activeWhere, terms));
+  var msgSessionIds = await Promise.all(terms.map(async function(term) {
+    var res = await query("SELECT DISTINCT session_id FROM tma1_messages WHERE " + sess_messageTermSQL(term) +
+      " AND ts > NOW() - INTERVAL '" + iv + "'");
+    return rowsToObjects(res).map(function(r) { return r.session_id; });
+  }));
+  var idsRes = await query(sess_listSessionIdsSQL(activeWhere, terms, msgSessionIds));
   var idRows = rowsToObjects(idsRes);
 
   var tbody = document.getElementById('sess-table-body');
@@ -495,10 +512,10 @@ async function sess_search() {
   if (!terms.length) { el.innerHTML = ''; return; }
   var iv = intervalSQL();
   var hookMatch = terms.map(sess_hookTermSQL).join(' AND ');
-  var msgMatch = terms.map(function(term) { return "matches_term(content, '" + escapeSQLString(term) + "')"; }).join(' AND ');
+  var msgMatch = terms.map(sess_messageTermSQL).join(' AND ');
   var results = await Promise.all([
     query("SELECT session_id, ts, 'hook' AS src, event_type AS msg_type, tool_name, agent_source, COALESCE(tool_input, '') AS content FROM tma1_hook_events WHERE " + hookMatch + " AND ts > NOW() - INTERVAL '" + iv + "' ORDER BY ts DESC LIMIT 25").catch(function() { return null; }),
-    query("SELECT session_id, ts, 'msg' AS src, message_type AS msg_type, '' AS tool_name, '' AS agent_source, COALESCE(content, '') AS content FROM tma1_messages WHERE " + msgMatch + " AND ts > NOW() - INTERVAL '" + iv + "' ORDER BY ts DESC LIMIT 25").catch(function() { return null; }),
+    query("SELECT DISTINCT session_id, ts, 'msg' AS src, message_type AS msg_type, '' AS tool_name, '' AS agent_source, COALESCE(content, '') AS content FROM tma1_messages WHERE " + msgMatch + " AND ts > NOW() - INTERVAL '" + iv + "' ORDER BY ts DESC LIMIT 25").catch(function() { return null; }),
   ]);
   var data = [];
   if (results[0]) data = data.concat(rowsToObjects(results[0]));
@@ -510,8 +527,7 @@ async function sess_search() {
   for (var i = 0; i < data.length; i++) {
     var d = data[i];
     var ms = tsToMs(d.ts);
-    var content = d.content || '';
-    if (content.length > 200) content = content.slice(0, 200) + '\u2026';
+    var content = sess_snippet(d.content || '', terms, 200);
     var label = d.tool_name || d.msg_type || '';
     var sSrc = d.agent_source || '';
     var sBadgeCls = sSrc === 'codex' ? 'badge-codex' : sSrc === 'copilot_cli' ? 'badge-copilot' : 'badge-cc';
@@ -522,6 +538,20 @@ async function sess_search() {
     html += '<div class="search-result-content">' + escapeHTML(content) + '</div></div>';
   }
   el.innerHTML = html;
+}
+
+// Long content is cut around the first keyword hit so the match is visible.
+function sess_snippet(content, terms, maxLen) {
+  if (content.length <= maxLen) return content;
+  var lower = content.toLowerCase();
+  var hit = -1;
+  for (var i = 0; i < terms.length; i++) {
+    var at = lower.indexOf(terms[i].toLowerCase());
+    if (at !== -1 && (hit === -1 || at < hit)) hit = at;
+  }
+  var start = Math.max(0, Math.min(hit - 60, content.length - maxLen));
+  var end = start + maxLen;
+  return (start > 0 ? '\u2026' : '') + content.slice(start, end) + (end < content.length ? '\u2026' : '');
 }
 
 // ── Tab change handler ─────────────────────────────────────────────────
