@@ -56,7 +56,7 @@ func TestClaudeThinkingOnlyKeepsUsage(t *testing.T) {
 	defer srv.Close()
 	w := &Watcher{sqlURL: srv.URL, logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
 	seen := map[string]struct{}{sessionStartKey: {}}
-	w.processLine("session", `{"type":"assistant","uuid":"message-one","message":{"role":"assistant","model":"test-model","content":[{"type":"thinking","thinking":"analysis"}],"usage":{"input_tokens":100,"output_tokens":20,"cache_read_input_tokens":80}}}`, seen, make(map[string]msgUsage))
+	w.processLine(context.Background(), "session", `{"type":"assistant","uuid":"message-one","message":{"role":"assistant","model":"test-model","content":[{"type":"thinking","thinking":"analysis"}],"usage":{"input_tokens":100,"output_tokens":20,"cache_read_input_tokens":80}}}`, seen, make(map[string]msgUsage))
 	assertAnySQLContains(t, []string{waitForSQL(t, ch)}, "'usage'", "100, 20, 80, 0")
 }
 
@@ -86,13 +86,13 @@ func TestClaudeStreamingUsageDeltas(t *testing.T) {
 	seen := map[string]struct{}{sessionStartKey: {}}
 	usage := map[string]msgUsage{}
 	line := `{"timestamp":"2026-10-28T10:00:00Z","type":"assistant","message":{"id":"response-1","role":"assistant","content":[{"type":"text","text":"answer"}],"usage":{"input_tokens":100,"output_tokens":1,"cache_read_input_tokens":80}}}`
-	w.processLine("session", line, seen, usage)
+	w.processLine(context.Background(), "session", line, seen, usage)
 	first := waitForSQL(t, ch)
 	if !strings.Contains(first, "1793181600000") {
 		t.Fatalf("source timestamp lost: %s", first)
 	}
-	w.processLine("session", line, seen, usage)
-	w.processLine("session", strings.Replace(line, `"output_tokens":1`, `"output_tokens":21`, 1), seen, usage)
+	w.processLine(context.Background(), "session", line, seen, usage)
+	w.processLine(context.Background(), "session", strings.Replace(line, `"output_tokens":1`, `"output_tokens":21`, 1), seen, usage)
 	sql := waitForSQL(t, ch)
 	if !strings.Contains(sql, "'usage'") || !strings.Contains(sql, ", 0, 20, 0, 0, NULL, NULL)") {
 		t.Fatalf("expected incremental output only: %s", sql)
@@ -127,15 +127,15 @@ func TestClaudeRepeatedRequestsKeepIdentityAndOriginalStart(t *testing.T) {
 	w := &Watcher{sqlURL: srv.URL, logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
 	seen, usage := map[string]struct{}{}, map[string]msgUsage{}
 	line := `{"timestamp":"2026-10-28T10:00:00Z","uuid":"first","type":"user","message":{"role":"user","content":"continue"}}`
-	w.processLine("session", line, seen, usage)
+	w.processLine(context.Background(), "session", line, seen, usage)
 	start := waitForSQL(t, ch)
 	if !strings.Contains(start, "1793181600000") {
 		t.Fatalf("backfill start uses ingestion time: %s", start)
 	}
 	waitForSQL(t, ch)
-	w.processLine("session", strings.Replace(line, `"first"`, `"second"`, 1), seen, usage)
+	w.processLine(context.Background(), "session", strings.Replace(line, `"first"`, `"second"`, 1), seen, usage)
 	waitForSQL(t, ch)
-	w.processLine("session", line, seen, usage)
+	w.processLine(context.Background(), "session", line, seen, usage)
 	select {
 	case sql := <-ch:
 		t.Fatalf("replayed prompt inserted: %s", sql)
@@ -162,12 +162,12 @@ func TestClaudeCacheWriteSplitAndTier(t *testing.T) {
 	seen := map[string]struct{}{sessionStartKey: {}}
 	usage := map[string]msgUsage{}
 	line := `{"timestamp":"2026-10-28T10:00:00Z","type":"assistant","message":{"id":"response-1","role":"assistant","content":[{"type":"text","text":"answer"}],"usage":{"input_tokens":10,"output_tokens":1,"cache_read_input_tokens":0,"cache_creation_input_tokens":300,"cache_creation":{"ephemeral_1h_input_tokens":200,"ephemeral_5m_input_tokens":100},"service_tier":"standard"}}}`
-	w.processLine("session", line, seen, usage)
+	w.processLine(context.Background(), "session", line, seen, usage)
 	if sql := waitForSQL(t, ch); !strings.Contains(sql, ", 10, 1, 0, 300, 200, 'standard')") {
 		t.Fatalf("missing long cache writes or tier: %s", sql)
 	}
 	grown := strings.NewReplacer(`"output_tokens":1`, `"output_tokens":5`, `"cache_creation_input_tokens":300`, `"cache_creation_input_tokens":350`, `"ephemeral_1h_input_tokens":200`, `"ephemeral_1h_input_tokens":250`).Replace(line)
-	w.processLine("session", grown, seen, usage)
+	w.processLine(context.Background(), "session", grown, seen, usage)
 	if sql := waitForSQL(t, ch); !strings.Contains(sql, ", 0, 4, 0, 50, 50, 'standard')") {
 		t.Fatalf("long cache writes must be recorded as deltas: %s", sql)
 	}
@@ -211,13 +211,13 @@ func TestClaudeCacheSplitSurvivesEntryWithoutSplit(t *testing.T) {
 			strconv.Itoa(output) + `,"cache_creation_input_tokens":200` + split + `,"service_tier":"standard"}}}`
 	}
 	withSplit := `,"cache_creation":{"ephemeral_1h_input_tokens":200}`
-	w.processLine("session", entry(1, withSplit), seen, usage)
+	w.processLine(context.Background(), "session", entry(1, withSplit), seen, usage)
 	waitForSQL(t, ch)
-	w.processLine("session", entry(2, ""), seen, usage)
+	w.processLine(context.Background(), "session", entry(2, ""), seen, usage)
 	if sql := waitForSQL(t, ch); !strings.HasSuffix(sql, ", 0, 1, 0, 0, NULL, 'standard')") {
 		t.Fatalf("entry without a split must leave its split unknown: %s", sql)
 	}
-	w.processLine("session", entry(3, withSplit), seen, usage)
+	w.processLine(context.Background(), "session", entry(3, withSplit), seen, usage)
 	if sql := waitForSQL(t, ch); !strings.HasSuffix(sql, ", 0, 1, 0, 0, 0, 'standard')") {
 		t.Fatalf("1-hour writes counted twice: %s", sql)
 	}

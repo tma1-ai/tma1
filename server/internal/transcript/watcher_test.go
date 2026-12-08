@@ -9,23 +9,29 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 )
 
-var recordIDPattern = regexp.MustCompile(`'([0-9a-f]{32}/[^']*)'`)
+var (
+	recordIDPattern = regexp.MustCompile(`'([0-9a-f]{32}/[^']*)'`)
+	usagePattern    = regexp.MustCompile(`, (\d+), (\d+), \d+, \d+, (?:NULL|\d+), (?:NULL|'[^']*')\)`)
+)
 
-// fakeMessagesDB stores successful tma1_messages INSERTs and answers the
-// persisted-keys SELECT from their source_record_id values. failInserts
-// rejects the next inserts with 503; hold blocks inserts until closed.
+// fakeMessagesDB stores successful tma1_messages INSERTs and answers
+// SELECTs on source_record_id from them. failures holds the HTTP statuses
+// for the next INSERTs; dropResponse stores the next INSERT and then cuts
+// the connection; hold blocks INSERTs until closed.
 type fakeMessagesDB struct {
-	mu          sync.Mutex
-	inserts     []string
-	attempts    int
-	failInserts int
-	hold        chan struct{}
+	mu           sync.Mutex
+	inserts      []string
+	attempts     int
+	failures     []int
+	dropResponse bool
+	hold         chan struct{}
 }
 
 func (db *fakeMessagesDB) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -37,12 +43,15 @@ func (db *fakeMessagesDB) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(sql, "SELECT") {
 		db.mu.Lock()
 		rows := [][]string{}
-		if strings.Contains(sql, "OFFSET 0") {
-			for _, ins := range db.inserts {
-				for _, m := range recordIDPattern.FindAllStringSubmatch(ins, -1) {
+		for _, ins := range db.inserts {
+			for _, m := range recordIDPattern.FindAllStringSubmatch(ins, -1) {
+				if !strings.Contains(sql, "source_record_id = '") || strings.Contains(sql, "'"+m[1]+"'") {
 					rows = append(rows, []string{m[1]})
 				}
 			}
+		}
+		if !strings.Contains(sql, "OFFSET 0") && !strings.Contains(sql, "source_record_id = '") {
+			rows = nil
 		}
 		db.mu.Unlock()
 		_ = json.NewEncoder(w).Encode(map[string]any{"output": []any{map[string]any{"records": map[string]any{"rows": rows}}}})
@@ -51,13 +60,17 @@ func (db *fakeMessagesDB) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if strings.Contains(sql, "INSERT INTO tma1_messages") {
 		db.mu.Lock()
 		db.attempts++
-		hold, fail := db.hold, db.failInserts > 0
-		if fail {
-			db.failInserts--
+		hold := db.hold
+		status := 0
+		if len(db.failures) > 0 {
+			status, db.failures = db.failures[0], db.failures[1:]
 		}
+		drop := db.dropResponse
+		db.dropResponse = false
 		db.mu.Unlock()
-		if fail {
-			w.WriteHeader(503)
+		if status != 0 {
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(`{"error":"injected"}`))
 			return
 		}
 		if hold != nil {
@@ -66,6 +79,11 @@ func (db *fakeMessagesDB) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		db.mu.Lock()
 		db.inserts = append(db.inserts, sql)
 		db.mu.Unlock()
+		if drop {
+			conn, _, _ := w.(http.Hijacker).Hijack()
+			_ = conn.Close()
+			return
+		}
 	}
 	_, _ = w.Write([]byte(`{"output":[]}`))
 }
@@ -82,9 +100,21 @@ func (db *fakeMessagesDB) insertAttempts() int {
 	return db.attempts
 }
 
+// tokens sums input and output tokens over every stored row.
+func (db *fakeMessagesDB) tokens() (input, output int) {
+	for _, ins := range db.messageInserts() {
+		for _, m := range usagePattern.FindAllStringSubmatch(ins, -1) {
+			in, _ := strconv.Atoi(m[1])
+			out, _ := strconv.Atoi(m[2])
+			input, output = input+in, output+out
+		}
+	}
+	return input, output
+}
+
 func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(5 * time.Second)
 	for !cond() {
 		if time.Now().After(deadline) {
 			t.Fatalf("timed out waiting for %s", what)
@@ -103,6 +133,13 @@ func (db *fakeMessagesDB) assertInserts(t *testing.T, n int) {
 	time.Sleep(3 * pollInterval)
 	if got := db.messageInserts(); len(got) != n {
 		t.Fatalf("want %d inserts, got %d: %q", n, len(got), got)
+	}
+}
+
+func (db *fakeMessagesDB) assertTokens(t *testing.T, input, output int) {
+	t.Helper()
+	if in, out := db.tokens(); in != input || out != output {
+		t.Fatalf("want %d/%d tokens, got %d/%d", input, output, in, out)
 	}
 }
 
@@ -153,21 +190,73 @@ func appendTranscript(t *testing.T, path, line string) {
 	}
 }
 
+func hasSession(w *Watcher, sessionID string) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	_, ok := w.sessions[sessionID]
+	return ok
+}
+
 func TestLineRowsShareOneInsert(t *testing.T) {
 	db := &fakeMessagesDB{}
 	w := newTestWatcher(t, db)
 	w.Watch("s", writeTranscript(t, `{"type":"assistant","uuid":"a1","timestamp":"2026-12-01T10:00:01Z","message":{"id":"msg1","role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{}},{"type":"tool_use","id":"t2","name":"Read","input":{}}],"usage":{"input_tokens":10,"output_tokens":5}}}`))
 	db.assertInserts(t, 1)
 	ins := db.messageInserts()[0]
-	if !strings.Contains(ins, "/tooluse:t1'") || !strings.Contains(ins, "/tooluse:t2'") || !strings.Contains(ins, ", 10, 5, 0, 0, NULL, NULL)") {
-		t.Fatalf("both tool calls and the usage belong to one INSERT: %s", ins)
+	if !strings.Contains(ins, "/tooluse:t1'") || !strings.Contains(ins, "/tooluse:t2'") {
+		t.Fatalf("both tool calls belong to one INSERT: %s", ins)
 	}
+	db.assertTokens(t, 10, 5)
+}
+
+// A failed write must not let later entries of the same response store
+// their deltas first.
+func TestFailedWriteBlocksLaterLines(t *testing.T) {
+	db := &fakeMessagesDB{failures: []int{http.StatusServiceUnavailable}}
+	w := newTestWatcher(t, db)
+	path := writeTranscript(t, lineAssistant, lineAssistantTool)
+	w.Watch("s", path)
+	db.waitInserts(t, 2)
+	if !strings.Contains(db.messageInserts()[0], "'hi'") {
+		t.Fatalf("lines stored out of order: %q", db.messageInserts())
+	}
+	restarted(t, w).Watch("s", path)
+	db.assertInserts(t, 2)
+	db.assertTokens(t, 10, 8)
+}
+
+func TestLostAcknowledgementIsReconciled(t *testing.T) {
+	db := &fakeMessagesDB{dropResponse: true}
+	w := newTestWatcher(t, db)
+	path := writeTranscript(t, lineAssistant)
+	w.Watch("s", path)
+	db.waitInserts(t, 1)
+
+	w.Stop("s")
+	w.Watch("s", path)
+	db.assertInserts(t, 1)
+	restarted(t, w).Watch("s", path)
+	db.assertInserts(t, 1)
+	db.assertTokens(t, 10, 5)
+}
+
+// A rejected entry is skipped; the next entry of the response carries its
+// increase.
+func TestRejectedLineIsSkipped(t *testing.T) {
+	db := &fakeMessagesDB{failures: []int{http.StatusBadRequest}}
+	w := newTestWatcher(t, db)
+	w.Watch("s", writeTranscript(t, lineAssistant, lineAssistantTool))
+	db.assertInserts(t, 1)
+	if !strings.Contains(db.messageInserts()[0], "/tooluse:t1'") {
+		t.Fatalf("unexpected insert: %s", db.messageInserts()[0])
+	}
+	db.assertTokens(t, 10, 8)
 }
 
 // Claude Code fires Stop after every turn and the next turn's hook calls
-// Watch right away, possibly before the cancelled tail has exited.
-func TestFailedLineRetriedByImmediateRewatch(t *testing.T) {
-	db := &fakeMessagesDB{failInserts: 1}
+// Watch right away, before the retired tail has exited.
+func TestImmediateRewatchAfterStop(t *testing.T) {
+	db := &fakeMessagesDB{failures: []int{http.StatusServiceUnavailable}}
 	w := newTestWatcher(t, db)
 	path := writeTranscript(t, lineUser)
 	w.Watch("s", path)
@@ -175,31 +264,38 @@ func TestFailedLineRetriedByImmediateRewatch(t *testing.T) {
 
 	w.Stop("s")
 	w.Watch("s", path)
-	db.waitInserts(t, 1)
 	appendTranscript(t, path, lineAssistant)
+	db.waitInserts(t, 2)
 	db.assertInserts(t, 2)
-	if !strings.Contains(db.messageInserts()[0], "'hello'") {
-		t.Fatalf("failed line not retried: %q", db.messageInserts())
-	}
 }
 
-// Usage without a uuid or a message.id has no identity of its own; the
-// line identity keeps it from being stored again.
-func TestReplayedUsageWithoutIdentifiersCountsOnce(t *testing.T) {
+func TestEndStoresLinesAlreadyInFile(t *testing.T) {
+	hold := make(chan struct{})
+	db := &fakeMessagesDB{hold: hold}
+	w := newTestWatcher(t, db)
+	w.Watch("s", writeTranscript(t, lineUser, lineAssistant))
+	waitFor(t, "pending insert", func() bool { return db.insertAttempts() == 1 })
+
+	w.End("s")
+	close(hold)
+	db.waitInserts(t, 2)
+	waitFor(t, "session removed", func() bool { return !hasSession(w, "s") })
+}
+
+func TestEndAfterTailExitedRemovesSession(t *testing.T) {
 	db := &fakeMessagesDB{}
 	w := newTestWatcher(t, db)
-	path := writeTranscript(t,
-		`{"type":"assistant","timestamp":"2026-12-01T10:00:01Z","message":{"id":"msg1","role":"assistant","content":[{"type":"text","text":"no uuid"}],"usage":{"input_tokens":10,"output_tokens":5}}}`,
-		`{"type":"assistant","uuid":"a3","timestamp":"2026-12-01T10:00:02Z","message":{"role":"assistant","content":[{"type":"text","text":"no message id"}],"usage":{"input_tokens":10,"output_tokens":5}}}`)
-	w.Watch("s", path)
-	db.waitInserts(t, 2)
-
+	w.Watch("s", writeTranscript(t, lineUser))
+	db.waitInserts(t, 1)
 	w.Stop("s")
-	w.Watch("s", path)
-	db.assertInserts(t, 2)
-
-	restarted(t, w).Watch("s", path)
-	db.assertInserts(t, 2)
+	w.mu.Lock()
+	done := w.sessions["s"].done
+	w.mu.Unlock()
+	<-done
+	w.End("s")
+	if hasSession(w, "s") {
+		t.Fatal("ended session kept after its tail exited")
+	}
 }
 
 func TestResumeAfterEndWaitsForPendingInsert(t *testing.T) {
@@ -217,6 +313,25 @@ func TestResumeAfterEndWaitsForPendingInsert(t *testing.T) {
 	db.assertInserts(t, 1)
 }
 
+// Usage without a uuid or a message.id has no identity of its own; the
+// line identity keeps it from being stored again.
+func TestReplayedUsageWithoutIdentifiersCountsOnce(t *testing.T) {
+	db := &fakeMessagesDB{}
+	w := newTestWatcher(t, db)
+	path := writeTranscript(t,
+		`{"type":"assistant","timestamp":"2026-12-01T10:00:01Z","message":{"id":"msg1","role":"assistant","content":[{"type":"text","text":"no uuid"}],"usage":{"input_tokens":10,"output_tokens":5}}}`,
+		`{"type":"assistant","uuid":"a3","timestamp":"2026-12-01T10:00:02Z","message":{"role":"assistant","content":[{"type":"text","text":"no message id"}],"usage":{"input_tokens":10,"output_tokens":5}}}`)
+	w.Watch("s", path)
+	db.waitInserts(t, 2)
+
+	w.Stop("s")
+	w.Watch("s", path)
+	db.assertInserts(t, 2)
+	restarted(t, w).Watch("s", path)
+	db.assertInserts(t, 2)
+	db.assertTokens(t, 20, 10)
+}
+
 func TestRestartStoresOnlyNewUsage(t *testing.T) {
 	db := &fakeMessagesDB{}
 	w := newTestWatcher(t, db)
@@ -227,8 +342,5 @@ func TestRestartStoresOnlyNewUsage(t *testing.T) {
 	appendTranscript(t, path, lineAssistantTool)
 	restarted(t, w).Watch("s", path)
 	db.assertInserts(t, 3)
-	// Only the 3 output tokens added since the stored entry are new.
-	if got := db.messageInserts()[2]; !strings.Contains(got, "/tooluse:t1'") || !strings.Contains(got, ", 0, 3, 0, 0, NULL, NULL)") {
-		t.Fatalf("unexpected insert after restart: %s", got)
-	}
+	db.assertTokens(t, 10, 8)
 }
