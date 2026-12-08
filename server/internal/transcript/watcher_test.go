@@ -240,17 +240,52 @@ func TestLostAcknowledgementIsReconciled(t *testing.T) {
 	db.assertTokens(t, 10, 5)
 }
 
-// A rejected entry is skipped; the next entry of the response carries its
-// increase.
-func TestRejectedLineIsSkipped(t *testing.T) {
+// A rejected INSERT holds the tail at its line, so the totals do not
+// depend on whether the transcript is replayed in this process or after a
+// restart.
+func TestRejectedLineHoldsTheTail(t *testing.T) {
 	db := &fakeMessagesDB{failures: []int{http.StatusBadRequest}}
 	w := newTestWatcher(t, db)
-	w.Watch("s", writeTranscript(t, lineAssistant, lineAssistantTool))
-	db.assertInserts(t, 1)
-	if !strings.Contains(db.messageInserts()[0], "/tooluse:t1'") {
-		t.Fatalf("unexpected insert: %s", db.messageInserts()[0])
-	}
+	path := writeTranscript(t, lineAssistant)
+	w.Watch("s", path)
+	waitFor(t, "rejected insert", func() bool { return db.insertAttempts() == 1 })
+
+	w.Stop("s")
+	w.Watch("s", path)
+	appendTranscript(t, path, lineAssistantTool)
+	db.waitInserts(t, 2)
 	db.assertTokens(t, 10, 8)
+
+	restarted(t, w).Watch("s", path)
+	db.assertInserts(t, 2)
+	db.assertTokens(t, 10, 8)
+}
+
+// GreptimeDB answers 408 when /v1/sql hits its request timeout.
+func TestRequestTimeoutIsRetried(t *testing.T) {
+	db := &fakeMessagesDB{failures: []int{http.StatusRequestTimeout}}
+	w := newTestWatcher(t, db)
+	w.Watch("s", writeTranscript(t, lineUser, lineAssistant))
+	db.waitInserts(t, 2)
+	if !strings.Contains(db.messageInserts()[0], "'hello'") {
+		t.Fatalf("timed-out line lost: %q", db.messageInserts())
+	}
+}
+
+func TestStopAllCancelsDisplacedTail(t *testing.T) {
+	db := &fakeMessagesDB{failures: []int{http.StatusServiceUnavailable}}
+	w := newTestWatcher(t, db)
+	path := writeTranscript(t, lineUser)
+	w.Watch("s", path)
+	waitFor(t, "failed insert", func() bool { return db.insertAttempts() == 1 })
+
+	w.Stop("s")
+	w.Watch("s", path)
+	w.StopAll()
+	time.Sleep(2 * writeRetryMin)
+	if n := db.insertAttempts(); n != 1 {
+		t.Fatalf("INSERT after shutdown: %d attempts", n)
+	}
 }
 
 // Claude Code fires Stop after every turn and the next turn's hook calls
