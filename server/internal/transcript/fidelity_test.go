@@ -57,8 +57,7 @@ func TestClaudeThinkingOnlyKeepsUsage(t *testing.T) {
 	w := &Watcher{sqlURL: srv.URL, logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
 	seen := map[string]struct{}{sessionStartKey: {}}
 	w.processLine("session", `{"type":"assistant","uuid":"message-one","message":{"role":"assistant","model":"test-model","content":[{"type":"thinking","thinking":"analysis"}],"usage":{"input_tokens":100,"output_tokens":20,"cache_read_input_tokens":80}}}`, seen, make(map[string]msgUsage))
-	sqls := []string{waitForSQL(t, ch), waitForSQL(t, ch)}
-	assertAnySQLContains(t, sqls, "'usage'", "100, 20, 80, 0")
+	assertAnySQLContains(t, []string{waitForSQL(t, ch)}, "'usage'", "100, 20, 80, 0")
 }
 
 func TestTranscriptTruncationPreservesUTF8(t *testing.T) {
@@ -149,7 +148,7 @@ func TestStoppedWatcherDoesNotStopReplacement(t *testing.T) {
 	w := &Watcher{sessions: map[string]*sessionWatch{"session": replacement}}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	w.tailFile(ctx, "session", t.TempDir()+"/missing.jsonl", old)
+	w.tailFile(ctx, "session", t.TempDir()+"/missing.jsonl", old, nil)
 	if replacement.stopped {
 		t.Fatal("old watcher marked its replacement as stopped")
 	}
