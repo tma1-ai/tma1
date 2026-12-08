@@ -26,12 +26,13 @@ var (
 // for the next INSERTs; dropResponse stores the next INSERT and then cuts
 // the connection; hold blocks INSERTs until closed.
 type fakeMessagesDB struct {
-	mu           sync.Mutex
-	inserts      []string
-	attempts     int
-	failures     []int
-	dropResponse bool
-	hold         chan struct{}
+	mu             sync.Mutex
+	inserts        []string
+	attempts       int
+	failures       []int
+	selectFailures int
+	dropResponse   bool
+	hold           chan struct{}
 }
 
 func (db *fakeMessagesDB) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -42,6 +43,12 @@ func (db *fakeMessagesDB) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	sql := r.Form.Get("sql")
 	if strings.HasPrefix(sql, "SELECT") {
 		db.mu.Lock()
+		if db.selectFailures > 0 {
+			db.selectFailures--
+			db.mu.Unlock()
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		rows := [][]string{}
 		for _, ins := range db.inserts {
 			for _, m := range recordIDPattern.FindAllStringSubmatch(ins, -1) {
@@ -378,4 +385,14 @@ func TestRestartStoresOnlyNewUsage(t *testing.T) {
 	restarted(t, w).Watch("s", path)
 	db.assertInserts(t, 3)
 	db.assertTokens(t, 10, 8)
+}
+
+// The hook that starts a tail may be the session's last, so a failed key
+// load must not leave the transcript unread.
+func TestKeyLoadFailureIsRetried(t *testing.T) {
+	db := &fakeMessagesDB{selectFailures: 1}
+	w := newTestWatcher(t, db)
+	w.Watch("s", writeTranscript(t, lineUser))
+	w.End("s")
+	db.waitInserts(t, 1)
 }

@@ -234,6 +234,9 @@ func (w *Watcher) tailFile(ctx context.Context, sessionID, filePath string, watc
 			}
 		}
 		w.mu.Unlock()
+		if watch.cancel != nil {
+			watch.cancel() // releases the child of the shutdown context
+		}
 		if watch.done != nil {
 			close(watch.done)
 		}
@@ -271,15 +274,20 @@ func (w *Watcher) tailFile(ctx context.Context, sessionID, filePath string, watc
 	}
 	defer f.Close()
 
-	if !watch.seeded {
-		if err := w.loadPersistedKeys(ctx, sessionID, seen); err != nil {
-			// Reading without the persisted keys would re-insert the whole
-			// transcript; the next hook event retries.
-			w.logger.Warn("transcript: load persisted rows failed, will retry on next hook",
-				"session", sessionID, "error", err)
-			return
+	// Reading without the persisted keys would re-insert the whole
+	// transcript, and the hook that started this tail may be the last one.
+	for backoff := writeRetryMin; !watch.seeded; backoff = min(2*backoff, writeRetryMax) {
+		err := w.loadPersistedKeys(ctx, sessionID, seen)
+		if err == nil {
+			watch.seeded = true
+			break
 		}
-		watch.seeded = true
+		w.logger.Warn("transcript: load persisted rows failed, retrying", "session", sessionID, "error", err)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(backoff):
+		}
 	}
 
 	reader := bufio.NewReader(f)
