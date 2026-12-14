@@ -49,7 +49,7 @@ func TestLockForwardSignal(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestLockHelper$", "--", "lock", "benchmark", "--", "sh", "-c",
-		"exec 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&-; echo ready; read line")
+		"exec 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&-; trap 'exit 42' INT QUIT; echo ready; read line")
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -64,6 +64,13 @@ func TestLockForwardSignal(t *testing.T) {
 	}
 	if line, err := bufio.NewReader(out).ReadString('\n'); err != nil || line != "ready\n" {
 		t.Fatalf("child: %q %v", line, err)
+	}
+	// Target only the wrapper so a forwarded interrupt cannot coalesce
+	// with one delivered directly to the child by the terminal.
+	for _, sig := range []os.Signal{syscall.SIGINT, syscall.SIGQUIT} {
+		if err := cmd.Process.Signal(sig); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if code := tryBenchmarkLock(t); code != 75 {
 		t.Errorf("exclusive lock while child is running: got %d, want 75", code)

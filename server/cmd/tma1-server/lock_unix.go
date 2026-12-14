@@ -52,6 +52,10 @@ func runWithLock(path string, shared, try bool, cmd *exec.Cmd) error {
 		case err := <-done:
 			return err
 		case sig := <-signals:
+			// The terminal already sends these to the entire foreground group.
+			if sig == syscall.SIGINT || sig == syscall.SIGQUIT {
+				continue
+			}
 			if err := cmd.Process.Signal(sig); err != nil && !errors.Is(err, os.ErrProcessDone) {
 				_, _ = fmt.Fprintf(os.Stderr, "lock: forward %s: %v\n", sig, err)
 			}
