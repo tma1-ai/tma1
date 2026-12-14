@@ -12,7 +12,6 @@ import (
 	"time"
 )
 
-// Run dispatch in a separate process because Unix exec replaces its caller.
 func TestLockHelper(t *testing.T) {
 	if i := slices.Index(os.Args, "--"); i >= 0 && i+1 < len(os.Args) && os.Args[i+1] == "lock" {
 		os.Exit(dispatch(os.Args[i:], os.Stdout, os.Stderr))

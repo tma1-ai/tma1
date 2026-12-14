@@ -7,15 +7,13 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 )
 
-func runWithLock(path string, shared, try bool, args []string) error {
-	exe, err := exec.LookPath(args[0])
-	if err != nil {
-		return err
-	}
+func runWithLock(path string, shared, try bool, cmd *exec.Cmd) error {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return err
@@ -40,10 +38,23 @@ func runWithLock(path string, shared, try bool, args []string) error {
 	if err != nil {
 		return fmt.Errorf("flock: %w", err)
 	}
-	// Replace the wrapper so signals reach the command directly. The open
-	// file description holds the lock across exec until its last close.
-	if _, err := unix.FcntlInt(f.Fd(), unix.F_SETFD, 0); err != nil {
-		return fmt.Errorf("inherit lock: %w", err)
+	// Keep the lock close-on-exec so build daemons cannot prolong it.
+	signals := make(chan os.Signal, 4)
+	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
+	defer signal.Stop(signals)
+	if err := cmd.Start(); err != nil {
+		return err
 	}
-	return unix.Exec(exe, args, os.Environ())
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	for {
+		select {
+		case err := <-done:
+			return err
+		case sig := <-signals:
+			if err := cmd.Process.Signal(sig); err != nil && !errors.Is(err, os.ErrProcessDone) {
+				_, _ = fmt.Fprintf(os.Stderr, "lock: forward %s: %v\n", sig, err)
+			}
+		}
+	}
 }

@@ -5,28 +5,24 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"syscall"
+	"os/signal"
 	"time"
-	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
-func runWithLock(path string, shared, try bool, args []string) error {
+func runWithLock(path string, shared, try bool, cmd *exec.Cmd) error {
 	p, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return err
 	}
-	// Share modes follow the inherited handle even if the wrapper dies.
 	var share uint32
 	if shared {
 		share = windows.FILE_SHARE_READ
 	}
-	sa := windows.SecurityAttributes{InheritHandle: 1}
-	sa.Length = uint32(unsafe.Sizeof(sa))
 	var h windows.Handle
 	for {
-		h, err = windows.CreateFile(p, windows.GENERIC_READ, share, &sa, windows.OPEN_ALWAYS, windows.FILE_ATTRIBUTE_NORMAL, 0)
+		h, err = windows.CreateFile(p, windows.GENERIC_READ, share, nil, windows.OPEN_ALWAYS, windows.FILE_ATTRIBUTE_NORMAL, 0)
 		if !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
 			break
 		}
@@ -39,8 +35,9 @@ func runWithLock(path string, shared, try bool, args []string) error {
 		return fmt.Errorf("open lock: %w", err)
 	}
 	defer windows.CloseHandle(h)
-	cmd := exec.Command(args[0], args[1:]...)
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-	cmd.SysProcAttr = &syscall.SysProcAttr{AdditionalInheritedHandles: []syscall.Handle{syscall.Handle(h)}}
+	// The console sends Ctrl+C to both processes. Wait for the child to exit.
+	interrupt := make(chan os.Signal, 1)
+	signal.Notify(interrupt, os.Interrupt)
+	defer signal.Stop(interrupt)
 	return cmd.Run()
 }

@@ -25,6 +25,4 @@ Wait by default. If independent work is available, try
 the command did not start. Do other work and retry with the same name.
 The child can also exit 75, so check stderr before retrying.
 
-Keep the protected command in the foreground. Descendants that inherit
-the lock can keep it held. Lock files remain after release. Never delete
-one to bypass contention.
+Lock files remain after release. Never delete one to bypass contention.

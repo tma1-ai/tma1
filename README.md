@@ -286,8 +286,8 @@ to skip waiting. On contention TMA1 prints `lock busy` and exits with
 code 75 without starting the command.
 
 Lock files remain in `$TMA1_DATA_DIR/locks` (default `~/.tma1/locks`).
-The OS releases the lock when the last inherited handle closes.
-Background processes that inherit the handle can extend the lock.
+The wrapper holds the lock until the direct child exits. Background
+processes started by the command do not inherit it.
 
 ## OTLP endpoints
 

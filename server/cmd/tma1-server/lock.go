@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"syscall"
 
 	"github.com/tma1-ai/tma1/server/internal/config"
 )
@@ -65,6 +66,9 @@ func runLock(args []string, stderr io.Writer) int {
 	}
 	var exit *exec.ExitError
 	if errors.As(err, &exit) {
+		if status, ok := exit.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+			return 128 + int(status.Signal())
+		}
 		return exit.ExitCode()
 	}
 	_, _ = fmt.Fprintf(stderr, "lock %s: %v\n", name, err)
@@ -85,5 +89,10 @@ func lockedCommand(name string, shared, try bool, args []string) error {
 	}
 	// Prefix names so Windows device names such as "con" are ordinary files.
 	path := filepath.Join(dir, "tma1-"+name+".lock")
-	return runWithLock(path, shared, try, args)
+	cmd := exec.Command(args[0], args[1:]...)
+	if cmd.Err != nil {
+		return cmd.Err
+	}
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	return runWithLock(path, shared, try, cmd)
 }
