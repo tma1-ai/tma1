@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.3.0-beta8
+
+- **Named locks coordinate benchmarks across worktrees.** Run
+  `tma1 lock benchmark -- cargo bench` for exclusive access. Builds and
+  tests using `tma1 lock benchmark --shared -- <cmd>` can run together
+  but wait for benchmarks to finish. Add `--try` to exit with code 75
+  when the lock is busy. Locks work without a running TMA1 server.
+- **Claude Code and Codex share the `tma1-lock` skill.** Re-run
+  `tma1 install --adapter claude-code` or `tma1 install --adapter codex`
+  after upgrading. Add `--skip-project-files` to leave project files alone.
+
 ## v0.3.0-beta7
 
 - **Claude Code conversations are stored once.** The transcript watcher
