@@ -29,6 +29,7 @@ sync-plugin:
 	@cp -R $(MAKEFILE_DIR)/claude-plugin/commands $(MAKEFILE_DIR)/server/internal/hooks/commands
 	@rm -rf $(MAKEFILE_DIR)/server/internal/hooks/codex-skills
 	@cp -R $(MAKEFILE_DIR)/claude-plugin/codex-skills $(MAKEFILE_DIR)/server/internal/hooks/codex-skills
+	@cp -R $(MAKEFILE_DIR)/claude-plugin/skills/tma1-lock $(MAKEFILE_DIR)/server/internal/hooks/codex-skills/
 	@echo "synced claude-plugin/{skills,commands,codex-skills}/ -> server/internal/hooks/"
 
 # Back-compat alias: pre-existing scripts / hooks may still target sync-skills.

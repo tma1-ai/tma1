@@ -224,10 +224,8 @@ tma1 build --watch --tag dev -- npm run dev
 tma1 build --watch --tag watch -- cargo watch -x test
 ```
 
-For one-shot commands (`make test`, `go test ./...`, `pytest`,
-`cargo build`), **don't bother** — just use the `Bash` tool directly.
-You already get the full output inline in the tool result, and any
-failure is visible to you immediately.
+One-shot commands can run directly unless they need to coordinate
+with other sessions.
 
 ### Why `tma1 build --watch` is worth it for persistent processes
 
@@ -249,3 +247,23 @@ when the session ends. `tma1 build --watch` solves that:
   starts emitting failures.
 
 Run `tma1 build --help` for the full flag list.
+
+## Coordinate benchmarks across sessions
+
+Use the same lock name across worktrees. By convention, benchmarks
+take `benchmark` exclusively. Heavy builds and tests share it so they
+can run together without overlapping a benchmark.
+
+```bash
+tma1 lock benchmark -- cargo bench
+tma1 lock benchmark --shared -- cargo build --release
+```
+
+The following commands install or refresh the selected adapter's hooks,
+MCP config and skills, including `tma1-lock`, without changing project files.
+Run only the command for the requested adapter.
+
+```bash
+tma1 install --adapter claude-code --skip-project-files
+tma1 install --adapter codex --skip-project-files
+```
