@@ -268,6 +268,27 @@ Supported flags:
 | `--no-color` | Strip ANSI color codes from captured output |
 | `--project DIR` | Override the project directory used for scoping (default: cwd) |
 
+## Named locks
+
+Sessions on the same machine can coordinate across worktrees by using
+the same lock name and data directory. For example, builds and tests
+can run together while benchmarks run alone.
+
+```bash
+tma1 lock benchmark --shared -- cargo build --release
+tma1 lock benchmark --shared -- cargo test
+tma1 lock benchmark -- cargo bench
+```
+
+Locks are exclusive by default. Different names are independent.
+Only commands using the same lock participate. Add `--try` before `--`
+to skip waiting. On contention TMA1 prints `lock busy` and exits with
+code 75 without starting the command.
+
+Lock files remain in `$TMA1_DATA_DIR/locks` (default `~/.tma1/locks`).
+The wrapper holds the lock until the direct child exits. Background
+processes started by the command do not inherit it.
+
 ## OTLP endpoints
 
 Use the wildcard endpoint when the agent or SDK supports it:
@@ -322,6 +343,7 @@ The installer symlinks `tma1-server` as `tma1`.
 | `tma1 install --adapter <name>` | Wire a coding agent into TMA1 (`claude-code`, `codex`) |
 | `tma1 uninstall --adapter <name>` | Reverse install for one adapter |
 | `tma1 build [--watch] -- <cmd>` | Wrap a build/test command and ship its output into `tma1_build_events` |
+| `tma1 lock NAME [--shared] [--try] -- <cmd>` | Run a command under a [named lock](#named-locks) |
 | `tma1 mcp-serve` | JSON-RPC MCP stdio server; spawned by agents, not invoked directly |
 | `tma1 help [SUB]` | Print top-level usage, or details for a specific subcommand |
 | `tma1 version` | Print the tma1-server version |

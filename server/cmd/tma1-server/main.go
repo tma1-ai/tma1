@@ -42,6 +42,7 @@ Subcommands:
   install      Wire a coding agent (claude-code, codex) into TMA1
   uninstall    Reverse install for one adapter
   build        Wrap a build/test command and ship its output to TMA1
+  lock         Run a command under a named local file lock
   mcp-serve    Run as JSON-RPC MCP stdio server (spawned by agents)
   help [SUB]   Print this help, or details for a specific subcommand
   version      Print the tma1-server version
@@ -61,6 +62,7 @@ Examples:
   tma1-server                                      # start the long-running server
   tma1-server install --adapter claude-code        # wire Claude Code into TMA1
   tma1-server build -- make test                   # ship build output to TMA1
+  tma1-server lock benchmark -- cargo bench        # reserve a benchmark window
   tma1-server help build                           # see all build flags
 
 See https://tma1.ai for full documentation.
@@ -258,6 +260,12 @@ func dispatch(args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 		return 0
+	case "lock":
+		if hasHelpFlag(args[2:]) {
+			_, _ = fmt.Fprint(stdout, lockHelpText)
+			return 0
+		}
+		return runLock(args[2:], stderr)
 	case "build":
 		if hasBuildHelpFlag(args[2:]) {
 			printBuildHelp(stdout)
@@ -288,6 +296,8 @@ func runHelp(args []string, stdout, stderr io.Writer) int {
 		printInstallHelp(stdout)
 	case "uninstall":
 		printUninstallHelp(stdout)
+	case "lock":
+		_, _ = fmt.Fprint(stdout, lockHelpText)
 	case "build":
 		printBuildHelp(stdout)
 	case "mcp-serve":

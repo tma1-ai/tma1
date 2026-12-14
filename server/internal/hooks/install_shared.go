@@ -407,7 +407,9 @@ Edit/Write target.
 - Call ` + "`get_context_bundle`" + ` after compaction or when context feels stale
 - Call ` + "`search_sessions`" + ` when the answer is in an earlier session ("how did we fix this before"), then ` + "`get_session_transcript`" + ` with the returned ` + "`session_id`" + ` to read it
 - Call ` + "`exec_query`" + ` for aggregates the purpose-built tools don't cover (cost by model, tool failure rates) — one read-only SELECT
-- Wrap persistent processes (dev servers, watchers like ` + "`npm run dev`" + `, ` + "`cargo watch`" + `) with ` + "`tma1 build --watch -- <cmd>`" + ` so output persists past your session; the next agent (or you, after compaction) reads it via ` + "`get_build_status`" + `. One-shot commands don't need wrapping — use Bash directly.
+- Wrap persistent processes (dev servers, watchers like ` + "`npm run dev`" + `, ` + "`cargo watch`" + `) with ` + "`tma1 build --watch -- <cmd>`" + ` so output persists past your session; the next agent (or you, after compaction) reads it via ` + "`get_build_status`" + `.
+- Coordinate across sessions and worktrees with a common lock name. Use ` + "`tma1 lock benchmark -- <cmd>`" + ` for benchmarks and ` + "`tma1 lock benchmark --shared -- <cmd>`" + ` for heavy builds and tests. Shared commands can overlap each other. Agree on another name for other resources.
+- Wait by default. To do other work while busy, add ` + "`--try`" + ` before ` + "`--`" + ` and retry later on exit 75 with ` + "`lock busy`" + `.
 ` + end)
 }
 
